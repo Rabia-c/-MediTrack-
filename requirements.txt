@@ -1,0 +1,1 @@
+streamlit>=1.40.0,<2.0.0\ngroq>=0.11.0\ngTTS>=2.5.3\nrequests>=2.31.0\nPillow>=10.0.0\npypdf>=5.0.0
