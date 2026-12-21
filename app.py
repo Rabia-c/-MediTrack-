@@ -1,8 +1,13 @@
 import os
 import io
 import csv
-import sqlite3
+import json
 import base64
+import sqlite3
+import hashlib
+import re
+import uuid
+import asyncio
 from datetime import datetime, date, time, timedelta
 from pathlib import Path
 
@@ -10,14 +15,15 @@ import requests
 import streamlit as st
 from groq import Groq
 from gtts import gTTS
+import edge_tts
+import plotly.express as px
 
 # ============================================================
-# MediTrack — beginner medicine management demonstration (SQLite)
+# MediTrack — anonymous medicine organizer
 # ============================================================
 st.set_page_config(page_title="MediTrack", page_icon="✚", layout="wide")
 DB_PATH = Path(os.getenv("MEDTRACK_DB_PATH", "meditrack.db"))
 CHAT_MODEL = "openai/gpt-oss-120b"
-VISION_MODEL = "qwen/qwen3.8-27b"
 WHISPER_MODEL = "whisper-large-v3"
 
 st.markdown("""
@@ -166,11 +172,12 @@ footer { visibility: hidden; }
 
 # --------------------------- DATABASE ---------------------------
 def db():
-    # SQLite is suitable for a beginner demo and local testing.
-    # On hosted platforms, local files may be reset and are not a secure
-    # multi-user database. Do not store real patient information here.
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=20)
+    # Separate database file for each anonymous active browser session.
+    guest_id = st.session_state.get("guest_id", "guest")
+    suffix = hashlib.sha256(guest_id.encode()).hexdigest()[:20]
+    user_db = DB_PATH.with_name(f"{DB_PATH.stem}_{suffix}{DB_PATH.suffix}")
+    user_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(user_db, check_same_thread=False, timeout=20)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 20000")
     return conn
@@ -288,6 +295,9 @@ def activity_all():
         return conn.execute("SELECT category,details,created_at FROM activity ORDER BY id DESC LIMIT 200").fetchall()
 
 
+if "guest_id" not in st.session_state:
+    st.session_state.guest_id = uuid.uuid4().hex
+
 init_db()
 
 # --------------------------- API / SECRETS ---------------------------
@@ -310,7 +320,7 @@ dose. Do not identify loose tablets by appearance. Do not claim a fact is verifi
 a trustworthy source is supplied. Explain uncertainty and encourage checking the official
 package leaflet and asking a pharmacist or qualified clinician. For urgent or worrying
 symptoms, advise contacting a qualified healthcare professional or local emergency service.
-Keep language clear and concise."""
+Keep answers short and direct, normally 3-6 bullet points or a brief paragraph. Start with the main answer. Mention common purpose and important warnings only when relevant. Never guess missing facts or give individual dosing instructions."""
 
 
 def chat_answer(question, lang, prior=None):
@@ -327,7 +337,7 @@ def chat_answer(question, lang, prior=None):
             model=CHAT_MODEL,
             messages=messages,
             temperature=0.25,
-            max_completion_tokens=900,
+            max_completion_tokens=450,
         )
         answer = result.choices[0].message.content
         if not answer or not str(answer).strip():
@@ -336,7 +346,7 @@ def chat_answer(question, lang, prior=None):
     except Exception as exc:
         raise RuntimeError(
             "Groq could not answer. Check your API key, model access and free-tier limits. "
-            f"Provider message: {exc}"
+            "Please retry later or check the server logs for details."
         ) from exc
 
 
@@ -351,65 +361,42 @@ def speech_to_text(audio, lang):
     return result.text
 
 
-def vision_read(image):
-    """Read visible medicine-package text with Groq vision; never identify loose pills."""
-    client = groq_client()
-    if not client:
-        raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit Secrets to read package images.")
-    mime = getattr(image, "type", "") or "image/jpeg"
-    if mime not in ("image/jpeg", "image/png", "image/webp"):
-        raise ValueError("Please upload a JPG, PNG or WEBP image.")
-    encoded = base64.b64encode(image.getvalue()).decode("utf-8")
-    image_url = f"data:{mime};base64,{encoded}"
-    try:
-        result = client.chat.completions.create(
-            model=VISION_MODEL,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": (
-                        "Read only the clearly visible printed text on this medicine package. "
-                        "List the visible product name, active ingredient, strength, expiry and "
-                        "manufacturer only if legible. Mark unclear fields as 'Not readable'. "
-                        "Do not guess, identify loose pills, recommend use, or provide dosage advice. "
-                        "State that the extracted text must be checked against the physical package."
-                    )},
-                    {"type": "image_url", "image_url": {"url": image_url}},
-                ],
-            }],
-            temperature=0.1,
-            max_completion_tokens=700,
-        )
-        text = (result.choices[0].message.content or "").strip()
-    except Exception as exc:
-        raise RuntimeError(
-            "Groq image reading failed. Check that your account can access the vision model "
-            "and that you have not reached the free-tier limits. "
-            f"Provider message: {exc}"
-        ) from exc
-    if not text:
-        return "No clear text was detected. Try a sharper, well-lit photo with the label facing the camera."
-    return ("Package text extraction (not verified):\n\n" + text +
-            "\n\nCheck every detail against the physical package and official leaflet. "
-            "This AI result cannot confirm product identity, authenticity, suitability or dosage.")
+def clean_for_speech(text):
+    """Remove Markdown decoration without removing spoken words or numbers."""
+    text = str(text or "")
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"!\[([^]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"[*_#>|~]+", " ", text)
+    text = re.sub(r"[\[\]{}()]+", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
 
 
 def speak(text, lang):
-    code = "ur" if lang == "Urdu" else "en"
+    cleaned = clean_for_speech(text)[:3500]
+    # Pakistani neural voices where the speech service is available.
+    voice = "ur-PK-UzmaNeural" if lang == "Urdu" else "en-PK-AsadNeural"
+
+    async def create_pakistani_voice():
+        communicator = edge_tts.Communicate(cleaned, voice)
+        parts = []
+        async for chunk in communicator.stream():
+            if chunk["type"] == "audio":
+                parts.append(chunk["data"])
+        return b"".join(parts)
+
+    try:
+        audio_data = asyncio.run(create_pakistani_voice())
+        if audio_data:
+            return audio_data
+    except Exception:
+        pass
+    # Fallback if the neural voice service is unavailable.
     audio = io.BytesIO()
-    gTTS(text=text[:3500], lang=code, slow=False).write_to_fp(audio)
+    gTTS(text=cleaned, lang="ur" if lang == "Urdu" else "en", slow=False).write_to_fp(audio)
     return audio.getvalue()
-
-
-def barcode_lookup(code):
-    if not code.isdigit() or not (8 <= len(code) <= 14):
-        raise ValueError("Enter a valid numeric barcode (8–14 digits).")
-    response = requests.get("https://api.fda.gov/drug/ndc.json",
-        params={"search": f'packaging.package_ndc:"{code}"', "limit": 5}, timeout=12)
-    if response.status_code == 404:
-        return []
-    response.raise_for_status()
-    return response.json().get("results", [])
 
 
 def occurrences(reminder, start_day=None, end_day=None):
@@ -432,9 +419,122 @@ def occurrences(reminder, start_day=None, end_day=None):
     return out
 
 
+
+# --------------------------- PORTABLE DATA BACKUP ---------------------------
+BACKUP_VERSION = 1
+MAX_BACKUP_BYTES = 10 * 1024 * 1024  # 10 MB safety limit
+
+
+def create_backup():
+    """Export this guest workspace as a portable JSON backup."""
+    with db() as conn:
+        conn.row_factory = sqlite3.Row
+        payload = {"app": "MediTrack", "backup_version": BACKUP_VERSION,
+                   "exported_at": datetime.now().isoformat(timespec="seconds"),
+                   "tables": {}}
+        for table in ("medicines", "reminders", "activity", "dose_events"):
+            rows = [dict(row) for row in conn.execute(f"SELECT * FROM {table}").fetchall()]
+            if table == "medicines":
+                for row in rows:
+                    if row.get("image") is not None:
+                        row["image"] = base64.b64encode(row["image"]).decode("ascii")
+            payload["tables"][table] = rows
+    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def restore_backup(raw_bytes):
+    """Validate a MediTrack backup and replace the current guest workspace atomically."""
+    if not raw_bytes or len(raw_bytes) > MAX_BACKUP_BYTES:
+        raise ValueError("Backup is empty or larger than the 10 MB limit.")
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("This file is not a valid MediTrack JSON backup.") from exc
+
+    if payload.get("app") != "MediTrack" or payload.get("backup_version") != BACKUP_VERSION:
+        raise ValueError("Unsupported backup file or backup version.")
+    tables = payload.get("tables")
+    required = {"medicines", "reminders", "activity", "dose_events"}
+    if not isinstance(tables, dict) or not required.issubset(tables):
+        raise ValueError("Backup is missing one or more required data tables.")
+
+    expected = {
+        "medicines": {"id", "name", "ingredient", "strength", "form", "barcode",
+                      "quantity", "low_stock", "expiry", "schedule", "notes", "created_at", "image"},
+        "reminders": {"id", "medicine_id", "title", "remind_date", "remind_time",
+                      "repeat_rule", "completed", "created_at"},
+        "activity": {"id", "category", "details", "created_at"},
+        "dose_events": {"id", "reminder_id", "medicine_id", "medicine_name",
+                        "scheduled_for", "status", "recorded_at"}
+    }
+    for table in required:
+        if not isinstance(tables[table], list):
+            raise ValueError(f"Invalid {table} data in backup.")
+        if len(tables[table]) > 20000:
+            raise ValueError(f"Too many records in {table}.")
+        for row in tables[table]:
+            if not isinstance(row, dict) or not expected[table].issubset(row):
+                raise ValueError(f"Invalid record found in {table}.")
+
+    medicine_ids = {row["id"] for row in tables["medicines"]}
+    reminder_ids = {row["id"] for row in tables["reminders"]}
+    for row in tables["medicines"]:
+        if not isinstance(row["name"], str) or not row["name"].strip():
+            raise ValueError("A medicine record has no valid name.")
+        if row["image"] is not None:
+            try:
+                decoded = base64.b64decode(row["image"], validate=True)
+            except Exception as exc:
+                raise ValueError("A medicine image in the backup is invalid.") from exc
+            if len(decoded) > 4 * 1024 * 1024:
+                raise ValueError("A medicine image exceeds the 4 MB limit.")
+            row["image"] = decoded
+    for row in tables["reminders"]:
+        if row["medicine_id"] is not None and row["medicine_id"] not in medicine_ids:
+            raise ValueError("A reminder refers to a missing medicine.")
+    for row in tables["dose_events"]:
+        if row["medicine_id"] is not None and row["medicine_id"] not in medicine_ids:
+            raise ValueError("An intake record refers to a missing medicine.")
+        if row["reminder_id"] is not None and row["reminder_id"] not in reminder_ids:
+            row["reminder_id"] = None
+
+    with db() as conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("BEGIN")
+            for table in ("dose_events", "reminders", "activity", "medicines"):
+                conn.execute(f"DELETE FROM {table}")
+            for row in tables["medicines"]:
+                cols = list(expected["medicines"])
+                conn.execute(
+                    f"INSERT INTO medicines ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                    [row.get(col) for col in cols])
+            for table in ("reminders", "activity", "dose_events"):
+                cols = list(expected[table])
+                for row in tables[table]:
+                    conn.execute(
+                        f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                        [row.get(col) for col in cols])
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+
+def delete_workspace_data():
+    """Delete records from this active guest workspace only."""
+    with db() as conn:
+        conn.execute("DELETE FROM dose_events")
+        conn.execute("DELETE FROM reminders")
+        conn.execute("DELETE FROM activity")
+        conn.execute("DELETE FROM medicines")
+        conn.commit()
+
+
 # --------------------------- SESSION STATE ---------------------------
-for key, default in {"messages": [], "last_answer": "", "voice_text": "", "package_result": "",
-                     "barcode_results": None}.items():
+for key, default in {"messages": [], "last_answer": "", "voice_text": ""}.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
@@ -464,8 +564,9 @@ with st.sidebar:
       WORKSPACE
     </div>
     """, unsafe_allow_html=True)
-    page = st.radio("MENU", ["Dashboard", "My Medicines", "Reminders", "Intake History",
-        "AI Assistant", "Package Reader", "Barcode Lookup", "Medicine Reports", "Activity History", "Settings & About"])
+    page = st.radio("MENU", ["📊 Dashboard", "💊 My Medicines", "⏰ Reminders", "🗓️ Intake History",
+        "🤖 AI Assistant", "📋 Medicine Reports", "🕘 Activity History", "💾 Data & Backup", "⚙️ Settings & About"])
+    page = page.split(" ", 1)[1]
     st.markdown("---")
     st.markdown("""
     <div style="background:rgba(255,255,255,.09);padding:14px;border-radius:13px;">
@@ -475,13 +576,13 @@ with st.sidebar:
       </div>
     </div>
     """, unsafe_allow_html=True)
-    st.markdown('<div style="margin-top:12px;"><span class="pill">AI chat</span> <span class="pill">Voice</span> <span class="pill">Package reader</span></div>', unsafe_allow_html=True)
-    st.caption("Single-user educational demo")
+    st.markdown('<div style="margin-top:12px;"><span class="pill">AI chat</span> <span class="pill">Voice</span> <span class="pill">Medicine pictures</span></div>', unsafe_allow_html=True)
+    st.caption("Anonymous guest workspace")
 
 st.markdown("""
 <div class="hero"><div class="kicker">Your personal medicine organiser</div>
 <div class="hero-title">MediTrack</div>
-<div class="hero-sub">A simple, AI-assisted space to organise your medicine list, review reminders and understand package information.</div></div>
+<div class="hero-sub">A simple, AI-assisted space to organise your medicine list, review reminders and understand medicine information.</div></div>
 """, unsafe_allow_html=True)
 meds = medicines_all()
 reminders = reminders_all()
@@ -518,26 +619,37 @@ if page == "Dashboard":
         for m in low: st.info(f"{m[1]} — quantity {m[6]} (low-stock threshold {m[7]})")
         if not (expired or expiring or low): st.success("No stock or expiry alerts based on the details entered.")
 
-    st.markdown("### Medicine stock overview")
+    st.markdown("### Your medicine routine")
     if meds:
-        stock_rows = [{"Medicine": m[1], "Quantity": int(m[6] or 0)} for m in meds]
-        st.bar_chart(stock_rows, x="Medicine", y="Quantity", use_container_width=True)
+        med_choices = {m[1]: m[0] for m in meds}
+        selected_names = st.multiselect("Show saved medicines", list(med_choices), default=list(med_choices))
+        selected_ids = {med_choices[name] for name in selected_names}
+        stock_rows = [{"Medicine": m[1], "Quantity": int(m[6] or 0)} for m in meds if m[0] in selected_ids]
+        if stock_rows:
+            fig = px.bar(stock_rows, x="Medicine", y="Quantity", color="Medicine", title="Saved medicine quantities", hover_data={"Medicine": True, "Quantity": True})
+            fig.update_layout(showlegend=False, height=340, clickmode="event+select")
+            st.plotly_chart(fig, use_container_width=True, key="dashboard_stock_chart")
+        else:
+            st.info("Select at least one saved medicine to view its chart.")
+        linked_events = [e for e in dose_history() if any(m[1] == e[0] and m[0] in selected_ids for m in meds)]
+        if linked_events:
+            status_counts = {"Taken": 0, "Skipped": 0, "Missed": 0}
+            for _, _, status, _ in linked_events:
+                if status in status_counts: status_counts[status] += 1
+            fig = px.pie([{"Status": key, "Count": value} for key, value in status_counts.items()], names="Status", values="Count", hole=0.52, title="Intake status for selected medicines")
+            fig.update_layout(height=340)
+            st.plotly_chart(fig, use_container_width=True, key="dashboard_intake_chart")
+        else:
+            st.caption("Intake graphs will update as you record doses for the selected medicines.")
     else:
-        st.info("Add medicines to see your stock chart here.")
+        st.info("Save a medicine to create a personal routine chart. Graphs use your saved records, not sample data.")
 
     st.markdown("### Recent intake summary")
     recent_events = dose_history()
     if recent_events:
-        status_counts = {"Taken": 0, "Skipped": 0}
-        for _, _, status, _ in recent_events:
-            if status in status_counts:
-                status_counts[status] += 1
-        st.bar_chart(
-            [{"Status": key, "Count": value} for key, value in status_counts.items()],
-            x="Status", y="Count", use_container_width=True
-        )
+        st.caption("The summary above is calculated from your saved medicine and intake records.")
     else:
-        st.caption("Your taken/skipped intake chart will appear after you record dose events.")
+        st.caption("Your intake summary will appear after you record dose events.")
 
     st.caption("In-app reminders appear while MediTrack is open. This app does not send background phone notifications or SMS.")
 
@@ -562,7 +674,7 @@ elif page == "My Medicines":
             ingredient = c2.text_input("Active ingredient (if known)", value=m[2] if m else "")
             strength = c1.text_input("Strength as printed", value=m[3] if m else "")
             form = c2.selectbox("Dosage form", ["Not specified","Tablet","Capsule","Syrup","Drops","Cream / ointment","Injection","Inhaler","Other"], index=(["Not specified","Tablet","Capsule","Syrup","Drops","Cream / ointment","Injection","Inhaler","Other"].index(m[4]) if m and m[4] in ["Not specified","Tablet","Capsule","Syrup","Drops","Cream / ointment","Injection","Inhaler","Other"] else 0))
-            barcode = c1.text_input("Barcode (optional)", value=m[5] if m else "")
+            barcode = m[5] if m else ""
             quantity = c2.number_input("Quantity recorded", min_value=0, max_value=100000, value=int(m[6]) if m else 0)
             low_stock = c1.number_input("Low-stock threshold", min_value=0, max_value=100000, value=int(m[7]) if m else 5)
             expiry_default = date.fromisoformat(m[8]) if m and m[8] else None
@@ -675,14 +787,14 @@ elif page == "Intake History":
                 chart_counts[status] += 1
             day_key = scheduled[:10]
             daily_counts[day_key] = daily_counts.get(day_key, 0) + 1
-        st.bar_chart(
-            [{"Status": key, "Count": value} for key, value in chart_counts.items()],
-            x="Status", y="Count", use_container_width=True
-        )
+        fig = px.bar([{"Status": key, "Count": value} for key, value in chart_counts.items()], x="Status", y="Count", color="Status", title="Taken, skipped and missed")
+        fig.update_layout(showlegend=False)
+        st.plotly_chart(fig, use_container_width=True)
         st.markdown("### Daily intake activity")
         daily_rows = [{"Date": day, "Dose events": count}
                       for day, count in sorted(daily_counts.items())]
-        st.line_chart(daily_rows, x="Date", y="Dose events", use_container_width=True)
+        fig = px.line(daily_rows, x="Date", y="Dose events", markers=True, title="Daily intake routine")
+        st.plotly_chart(fig, use_container_width=True)
         for name, scheduled, status, recorded in all_rows:
             with st.container(border=True):
                 c1,c2 = st.columns([3,1])
@@ -697,91 +809,52 @@ elif page == "Intake History":
 
 # --------------------------- AI ASSISTANT ---------------------------
 elif page == "AI Assistant":
-    st.subheader("AI medicine-information assistant")
-    st.caption("General educational information only. AI responses can be incorrect or incomplete.")
+    st.subheader("💬 Medicine information assistant")
+    st.caption("Short, general medicine information in English or Urdu.")
     lang = st.selectbox("Response language", ["English", "Urdu"])
-    st.caption(f"AI provider: Groq · Chat model: {CHAT_MODEL}")
-    st.info("Do not use AI for diagnosis, personal dosage, or treatment decisions. Verify medicine information with a pharmacist or clinician.")
+    st.info("General information only. Do not use this app for diagnosis, choosing a medicine, or changing a prescribed dose. Confirm important details with a pharmacist or clinician.")
+    st.caption("Enter a medicine name in your question to ask about it.")
+    st.caption(f"AI provider: Groq · Chat model: {CHAT_MODEL} · Voice recognition: Whisper")
     with st.expander("🎙️ Ask using your voice"):
         recording = st.audio_input("Record a short question")
         if recording and st.button("Transcribe voice with Whisper"):
             try:
-                with st.spinner("Converting speech to text..."):
+                with st.spinner("Recognising speech..."):
                     st.session_state.voice_text = speech_to_text(recording, lang)
-            except Exception as e: st.error(f"Speech recognition failed: {e}")
+            except Exception as e:
+                st.error(f"Speech recognition failed: {e}")
         if st.session_state.voice_text:
             st.text_area("Recognised words — review before sending", key="voice_text")
-            st.button("Clear voice input", key="clear_voice_input_button",
-                      on_click=clear_voice_input)
-    question = st.text_area("Your question", placeholder="Ask a general medicine-information question...", height=100)
+            st.button("Clear voice input", key="clear_voice_input_button", on_click=clear_voice_input)
+    question = st.text_area("Your medicine question", placeholder="Example: What is this medicine commonly used for?", height=90)
     if st.button("Ask MediTrack", type="primary", use_container_width=True):
         q = question.strip() or st.session_state.voice_text.strip()
-        if not q: st.warning("Type or record a question first.")
-        elif len(q) > 1800: st.warning("Please keep the question under 1,800 characters.")
+        if not q:
+            st.warning("Type or record a question first.")
+        elif len(q) > 1800:
+            st.warning("Please keep the question under 1,800 characters.")
         else:
             try:
-                with st.spinner("Asking MediTrack AI..."):
+                with st.spinner("Preparing a short answer..."):
                     answer = chat_answer(q, lang, st.session_state.messages)
                 st.session_state.messages.extend([{"role":"user","content":q},{"role":"assistant","content":answer}])
                 st.session_state.last_answer = answer
-                log_event("AI question", f"Groq: {q[:160]}")
-            except Exception as e: st.error(f"AI request failed: {e}")
+                log_event("AI question", q[:160])
+            except Exception as e:
+                st.error(f"AI request failed: {e}")
     if st.session_state.messages:
         st.markdown("### Conversation")
-        for msg in st.session_state.messages[-12:]:
-            with st.chat_message(msg["role"]): st.markdown(msg["content"])
+        for msg in st.session_state.messages[-10:]:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
     if st.session_state.last_answer and st.button("🔊 Speak latest answer"):
         try:
-            with st.spinner("Creating audio..."):
+            with st.spinner("Preparing speech..."):
                 audio = speak(st.session_state.last_answer, lang)
             st.audio(audio, format="audio/mp3")
-        except Exception as e: st.error(f"Text-to-speech is unavailable: {e}")
+        except Exception as e:
+            st.error(f"Text-to-speech is unavailable: {e}")
     st.button("Clear conversation", on_click=clear_conversation)
-
-# --------------------------- PACKAGE READER ---------------------------
-elif page == "Package Reader":
-    st.subheader("Medicine package image reader")
-    st.caption(f"Uses Groq vision ({VISION_MODEL}) to read visible text from a medicine box, bottle or leaflet.")
-    st.warning("This tool cannot verify authenticity, decide whether a medicine is suitable, or identify loose tablets.")
-    image = st.file_uploader("Upload a clear package photo", type=["png","jpg","jpeg","webp"])
-    if image:
-        st.image(image, caption="Uploaded medicine package", use_container_width=True)
-        if st.button("Read package text", type="primary", use_container_width=True):
-            if len(image.getvalue()) > 8 * 1024 * 1024: st.error("Please upload an image smaller than 8 MB.")
-            else:
-                try:
-                    with st.spinner("Reading visible package information..."):
-                        result = vision_read(image)
-                    st.session_state.package_result = result
-                    log_event("Package image read", image.name)
-                except Exception as e: st.error(f"Image reading failed: {e}")
-    if st.session_state.package_result:
-        st.markdown("### Extracted information")
-        st.write(st.session_state.package_result)
-        st.info("Confirm every field against the physical package. AI may misread text; ask a pharmacist if anything is unclear.")
-
-# --------------------------- BARCODE LOOKUP ---------------------------
-elif page == "Barcode Lookup":
-    st.subheader("Barcode lookup")
-    st.caption("Searches the US FDA drug package database where a matching code exists. Coverage for products sold in Pakistan is limited.")
-    code = st.text_input("Enter barcode digits", max_chars=14, placeholder="Digits printed below the barcode")
-    if st.button("Search database", type="primary"):
-        try:
-            st.session_state.barcode_results = barcode_lookup(code.strip())
-            log_event("Barcode lookup", code.strip())
-        except requests.RequestException as e: st.error(f"Database connection problem: {e}")
-        except ValueError as e: st.error(str(e))
-        except Exception as e: st.error(f"Lookup failed: {e}")
-    if st.session_state.barcode_results is not None:
-        results = st.session_state.barcode_results
-        if not results: st.warning("No matching entry was found. This does not mean the medicine is invalid.")
-        for item in results:
-            st.markdown(f"**{item.get('brand_name') or item.get('generic_name') or 'Product name not available'}**")
-            st.write(f"Generic name: {item.get('generic_name','Not listed')}")
-            manufacturers = item.get("openfda", {}).get("manufacturer_name", [])
-            st.write("Manufacturer: " + (", ".join(manufacturers) if manufacturers else "Not listed"))
-            st.caption("Database result only. Confirm the package independently.")
-            st.divider()
 
 # --------------------------- MEDICINE REPORTS ---------------------------
 elif page == "Medicine Reports":
@@ -819,22 +892,67 @@ elif page == "Activity History":
             st.markdown(f"**{category}**"); st.write(details); st.caption(created)
 
 # --------------------------- SETTINGS ---------------------------
+elif page == "Data & Backup":
+    st.subheader("Your data and backup")
+    st.write("Download a copy of this workspace or restore a backup on this device/session.")
+    st.warning(
+        "MediTrack currently stores records in a database on the app host, separated by an "
+        "anonymous session ID. This is **not browser-only storage**. Hosting restarts, a new "
+        "session, or a different device may make this workspace unavailable. Export backups "
+        "regularly and keep them somewhere private."
+    )
+
+    st.markdown("### 1. Export your data")
+    st.caption("The backup includes medicine details and pictures, reminders, intake history and activity records.")
+    backup_bytes = create_backup()
+    st.download_button(
+        "⬇️ Download full MediTrack backup",
+        data=backup_bytes,
+        file_name=f"meditrack_backup_{date.today().isoformat()}.json",
+        mime="application/json",
+        use_container_width=True,
+    )
+    st.caption("A backup may contain private health-related information. Do not share it publicly or upload it to GitHub.")
+
+    st.markdown("### 2. Restore a backup")
+    st.info("Restoring replaces the data in the current anonymous workspace. Download a backup first if you want to keep the current records.")
+    uploaded_backup = st.file_uploader("Choose a MediTrack JSON backup", type=["json"], key="backup_restore_file")
+    confirm_restore = st.checkbox("I understand that restoring will replace the current workspace data.", key="confirm_restore")
+    if st.button("Restore selected backup", type="primary", disabled=(uploaded_backup is None or not confirm_restore)):
+        try:
+            restore_backup(uploaded_backup.getvalue())
+            st.success("Backup restored successfully. The page will refresh.")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Backup could not be restored: {exc}")
+
+    st.markdown("### 3. Delete this workspace's data")
+    st.caption("This deletes records linked to the currently active anonymous workspace only.")
+    confirm_delete = st.checkbox("I understand this permanently deletes the current workspace records.", key="confirm_workspace_delete")
+    if st.button("Delete all current workspace data", disabled=not confirm_delete):
+        try:
+            delete_workspace_data()
+            st.success("Current workspace data deleted.")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not delete workspace data: {exc}")
+
 elif page == "Settings & About":
-    st.subheader("Settings and project information")
+    st.subheader("Settings and about MediTrack")
     st.markdown("### AI configuration")
     st.write(f"Groq chat model: `{CHAT_MODEL}`")
-    st.write(f"Groq vision model: `{VISION_MODEL}`")
-    st.write(f"Groq speech recognition: `{WHISPER_MODEL}`")
-    st.write("Text-to-speech: gTTS")
-    st.markdown("### Required API secrets")
+    st.write(f"Speech recognition: `{WHISPER_MODEL}`")
+    st.write("Text-to-speech: gTTS (English / Urdu)")
+    st.markdown("### Required API secret")
     st.code('GROQ_API_KEY = "your_groq_key"', language="toml")
-    st.caption("Only GROQ_API_KEY is required for AI features. Never commit real API keys to GitHub. Groq Free tier has usage limits; this app does not upgrade your account or add billing.")
-    st.markdown("### Data and privacy")
-    st.warning("This beginner version uses one local SQLite database and has no user accounts. If several people open the public website, they may share the same data; their records are NOT private or separated. Streamlit Cloud local files may also be reset. Use dummy exhibition data only — never enter real or sensitive patient information.")
-    st.markdown("### Limitations")
-    st.markdown("- This is an educational demonstration, not a medical device or patient-care service.\n- AI output and OCR can be inaccurate; verify package information with a qualified pharmacist or clinician.\n- No diagnosis, prescribing, personal dose calculations or treatment changes.\n- Package reader extracts visible printed text only; it cannot authenticate a product or identify loose pills.\n- Barcode and FDA label results may not include Pakistani products.\n- Reminders appear inside the app; no background push notifications or SMS are sent.\n- SQLite is a local demonstration database: records are not separated by visitor, and hosted local files may reset. Do not enter real or sensitive patient information.")
+    st.caption("Add your Groq API key in Streamlit Secrets. Never publish your real key in GitHub. Free API limits may apply.")
+    st.markdown("### Guest privacy")
+    st.info("Each active app session receives its own anonymous workspace. No username or password is required. Medicine, reminder and intake records are stored in a separate SQLite database file on the app host for that session. Chat history is kept in the active Streamlit session.")
+    st.warning("Guest workspaces are not permanent accounts. Data may be lost when the hosted app restarts or a new session is created, and it will not automatically follow you to another device. Use Data & Backup to export a private copy. Do not enter real patient records or sensitive health information.")
+    st.markdown("### Important limitations")
+    st.markdown("- MediTrack provides general medicine information and personal organization tools; it is not a medical device or substitute for professional care.\n- AI answers may be incomplete or incorrect. Verify important details with a pharmacist or qualified clinician.\n- MediTrack does not diagnose, prescribe, calculate personal doses, or recommend treatment changes.\n- Reminders appear while the app is open; background push notifications and SMS are not sent.\n- Medicine information may not cover every product available in Pakistan.")
     st.markdown("### Technology")
-    st.write("Python · Streamlit · Groq API (chat, vision and Whisper voice transcription) · gTTS · SQLite · OpenFDA API · GitHub · Streamlit Community Cloud")
+    st.write("Python · Streamlit · Groq AI · Whisper · Edge TTS · gTTS · SQLite · Plotly")
 
 st.markdown("---")
-st.caption("MediTrack · Educational medicine-management demonstration · Always verify medicine information with a qualified healthcare professional.")
+st.caption("MediTrack · Medicine organization and information · Always verify medicine information with a qualified healthcare professional.")
